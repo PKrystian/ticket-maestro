@@ -30,7 +30,7 @@ export async function processEmailJob(id: string): Promise<EmailStatus | 'PROCES
   if (!claim.reservation) return claim.status as EmailStatus | 'PROCESSING' | 'CANCELLED';
 
   const ticketsSnapshot = await db.collection('tickets').where('reservationId', '==', id).get();
-  const codes = ticketsSnapshot.docs.filter(ticket => ticket.get('status') !== 'CANCELLED').map(ticket => String(ticket.get('code')));
+  const codes = ticketsSnapshot.docs.filter(ticket => ticket.get('status') !== 'CANCELLED').map(ticket => ticket.get('seatLabel') ? `${String(ticket.get('code'))} — ${String(ticket.get('seatLabel'))}` : String(ticket.get('code')));
   const result = await sendConfirmation({ email: claim.reservation.email, eventTitle: claim.reservation.eventTitle, codes, reservationId: id });
   const now = new Date().toISOString();
   const retryDelaySeconds = Math.min(300, 2 ** Math.min(claim.attempt, 8));

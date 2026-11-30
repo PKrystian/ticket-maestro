@@ -148,6 +148,8 @@ E2E_BASE_URL=http://localhost:8080 pnpm test:e2e  # use an already-running Docke
 
 ## Performance experiments
 
+Preparing a class session (local stack only): `pnpm perf:prepare` then `pnpm perf:check`; the step-by-step guide is [ZAJECIA_TESTY_OBCIAZENIOWE.md](docs/ZAJECIA_TESTY_OBCIAZENIOWE.md). Live counters are at `http://localhost:8080/metrics`.
+
 All performance scripts default to `http://localhost:8080`. Remote targets are rejected unless `ALLOW_REMOTE_LOAD_TESTS=true`; the 500-user test signs in to the local Auth emulator and requires locally seeded load users.
 
 ```bash

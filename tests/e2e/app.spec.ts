@@ -3,10 +3,10 @@ import { expect, test } from '@playwright/test';
 test('catalog search and event details show current inventory', async ({ page }) => {
   await page.goto('/wydarzenia');
   await expect(page.getByRole('heading', { name: /odkryj wydarzenia/i })).toBeVisible();
-  await expect(page.getByText('Noc Świateł — koncert na Stadionie')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Noc Świateł — koncert na Stadionie' })).toBeVisible();
   await page.getByLabel('Szukaj wydarzeń').fill('design');
-  await expect(page.getByText('Design Systems Meetup')).toBeVisible();
-  await expect(page.getByText('Noc Świateł — koncert na Stadionie')).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Design Systems Meetup' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Noc Świateł — koncert na Stadionie' })).toHaveCount(0);
 });
 
 test('registration creates a normal user account', async ({ page }) => {
@@ -23,17 +23,21 @@ test('registration creates a normal user account', async ({ page }) => {
 
 test('a user can create a reservation, complete simulated checkout, and print ticket details', async ({ page }) => {
   await page.goto('/login');
-  await page.getByRole('button', { name: /użyj konta demo/i }).click();
+  await page.getByRole('button', { name: /użyj konta użytkownika/i }).click();
   await page.getByRole('button', { name: /zaloguj się/i }).last().click();
   await expect(page).toHaveURL(/moje-rezerwacje/);
   await page.getByRole('link', { name: /znajdź wydarzenie/i }).click();
   await page.getByRole('link', { name: /jazz nad wartą/i }).click();
   await expect(page.getByRole('button', { name: 'Wyloguj' })).toBeVisible();
-  await page.getByRole('button', { name: /zarezerwuj bilety/i }).click();
+  // Jazz nad Wartą has numbered seating: pick the first free seat on the hall plan.
+  await page.getByRole('button', { name: /— wolne$/ }).first().click();
+  await expect(page.getByText(/rząd \d+, miejsce \d+/i).first()).toBeVisible();
+  await page.getByRole('button', { name: /zarezerwuj/i }).click();
   await expect(page).toHaveURL(/rezerwacja\//);
   await page.getByRole('button', { name: /potwierdź zakup testowy/i }).click();
   await expect(page).toHaveURL(/potwierdzenie\//);
   await expect(page.getByText(/TM-[A-Z0-9]{12}/)).toBeVisible();
+  await expect(page.getByText(/rząd \d+, miejsce \d+/i).first()).toBeVisible();
   await expect(page.getByRole('button', { name: /drukuj \/ zapisz pdf/i })).toBeVisible();
 });
 

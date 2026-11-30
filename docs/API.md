@@ -14,7 +14,9 @@ The full OpenAPI document is [`apps/api/openapi.json`](../apps/api/openapi.json)
 | `POST` | `/events` | Manager/admin | Create event. |
 | `PUT` / `DELETE` | `/events/:id` | Owner-manager/admin | Update or delete with reservation safeguards. |
 | `GET` | `/manager/events` | Manager/admin | Cursor-page manager-owned events; admin sees all. |
-| `POST` | `/events/:id/reservations` | Authenticated | Reserve 1–5 tickets; requires `Idempotency-Key`. |
+| `GET` | `/manager/events/:id/stats` | Owner manager or admin | Reservations, tickets and simulated revenue per status (count/sum aggregations) and, for seated events, sold/held seat IDs. |
+| `GET` | `/events/:id/seats` | Public | Hall plan (`seatMap`) and `taken` seat IDs for numbered-seating events; 404 `SEAT_MAP_NOT_FOUND` otherwise. |
+| `POST` | `/events/:id/reservations` | Authenticated | Reserve `{ quantity: 1–5 }` (general admission) or `{ seats: ["P-3-12", …] }` (1–5 seats, numbered seating); requires `Idempotency-Key`. A taken seat returns 409 `SEATS_TAKEN` with `details.seats`. |
 | `GET` | `/reservations` | Authenticated | Own most recent reservations. |
 | `POST` | `/reservations/:id/checkout` | Owner | Simulated purchase verification. |
 | `POST` | `/reservations/:id/cancel` | Owner | Cancel an eligible reservation atomically. |
@@ -36,5 +38,17 @@ Checkout does not charge a payment method. It confirms tickets and queues an out
 
 - `/healthz`: process liveness.
 - `/readyz`: Firestore readiness.
+- `/metrics`: Prometheus-format counters (requests, latency histograms, error codes, transaction retries); off in production unless `METRICS_ENABLED=true`. `POST /metrics/reset` (non-production) zeroes them.
 - `PUT /api/admin/failure-injection`: available only when `ENABLE_FAILURE_INJECTION=true` and the process is not production; requires admin. Modes are `none`, `latency`, or `error`.
 - `/api/internal/email-jobs/:id`: registered only when the complete optional Cloud Tasks configuration is present; verifies the Cloud Tasks OIDC service account before processing.
+
+## Prices
+
+Prices are integers in grosze. `price` on the event is the ticket price (and the default for seat sections); `seatMap.sections[].price` overrides it per section. A new reservation stores `unitPrices` and `totalPrice`, and each ticket stores its `price`. Payment stays a simulated verification step — no payment data is collected.
+
+## Numbered seating and holds
+
+Events with a `seatMap` sell specific seats (ID format `SECTION-ROW-SEAT`, e.g. `P-3-12`); other events keep the ticket pool. Sending the wrong body type returns 400 `SEATS_REQUIRED` / `SEATS_NOT_SUPPORTED`; seats outside the plan return 400 `INVALID_SEATS`.
+
+Every new reservation carries `expiresAt` (default 10 minutes, `RESERVATION_HOLD_SECONDS` overrides it). After that moment the hold is released: checkout returns 409 `RESERVATION_EXPIRED`, the reservation becomes `EXPIRED`, and the tickets/seats return to the pool. The API process sweeps expired holds every `RESERVATION_SWEEP_MS` (default 30 s, `0` disables it); a seat whose hold expired is also taken over immediately by the next booking of that seat.
+

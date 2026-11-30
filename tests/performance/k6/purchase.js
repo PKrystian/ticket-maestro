@@ -1,13 +1,16 @@
 import { Counter, Trend } from 'k6/metrics';
 import { check, sleep } from 'k6';
-import { authToken, bearer, get, post, summary } from './lib.js';
+import { authToken, bearer, get, post, reservationPayload, summary } from './lib.js';
 
 const emailFailures = new Counter('purchase_email_failures');
 const emailCompletion = new Trend('purchase_email_completion_ms', true);
 export const options = { vus: Number(__ENV.VUS || 5), iterations: Number(__ENV.ITERATIONS || 20), thresholds: { http_req_failed: ['rate<0.1'], http_req_duration: ['p(95)<10000'], purchase_email_failures: ['count==0'] } };
 export default function () {
   const token = authToken(); const auth = bearer(token); const eventId = __ENV.EVENT_ID || 'jazz-nad-warta';
-  const reservation = post(`/api/events/${eventId}/reservations`, { quantity: 1 }, { ...auth, headers: { ...auth.headers, 'idempotency-key': `purchase-${__VU}-${__ITER}-${Date.now()}` } });
+  const payload = reservationPayload(eventId);
+  check(payload, { 'free ticket or seat found': value => value !== null });
+  if (!payload) return;
+  const reservation = post(`/api/events/${eventId}/reservations`, payload, { ...auth, headers: { ...auth.headers, 'idempotency-key': `purchase-${__VU}-${__ITER}-${Date.now()}` } });
   check(reservation, { 'reservation created': response => response.status === 201 });
   if (reservation.status !== 201) return;
   const id = reservation.json('reservation.id');

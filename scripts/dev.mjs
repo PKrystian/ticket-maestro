@@ -1,7 +1,8 @@
 import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
 
-const env = { ...process.env, NODE_ENV: 'development', ENABLE_FAILURE_INJECTION: process.env.ENABLE_FAILURE_INJECTION ?? 'true', FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID ?? 'ticket-maestro-local', FIREBASE_AUTH_EMULATOR_HOST: process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '127.0.0.1:9099', FIRESTORE_EMULATOR_HOST: process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8081' };
+const env = { ...process.env, NODE_ENV: 'development', ENABLE_FAILURE_INJECTION: process.env.ENABLE_FAILURE_INJECTION ?? 'true', FIREBASE_PROJECT_ID: process.env.FIREBASE_PROJECT_ID ?? 'ticket-maestro-local', FIREBASE_AUTH_EMULATOR_HOST: process.env.FIREBASE_AUTH_EMULATOR_HOST ?? '127.0.0.1:9099', FIRESTORE_EMULATOR_HOST: process.env.FIRESTORE_EMULATOR_HOST ?? '127.0.0.1:8081', RATE_LIMIT_MAX: process.env.RATE_LIMIT_MAX ?? '0' };
+// Local stack only: the per-IP rate limit is off so k6 (one IP for every virtual user) measures the app, not the limiter.
 const children = [];
 const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
 const emulator = spawn(pnpm, ['exec', 'firebase', 'emulators:start', '--project', env.FIREBASE_PROJECT_ID, '--only', 'auth,firestore'], { stdio: 'inherit', env });
