@@ -7,6 +7,7 @@ function seatMapKey(map: SeatMap | undefined): string {
   return JSON.stringify([map.stageLabel ?? '', map.sections.map(section => [section.id, section.name, section.rows, section.seatsPerRow, section.tier ?? 0, section.aisles ?? []])]);
 }
 import { db } from '../firebase.js';
+import { releaseExpiredHolds, seatStateRef } from './reservations.js';
 import { ApiError } from '../errors.js';
 
 function toEvent(id: string, data: DocumentData): EventRecord {
@@ -57,6 +58,8 @@ export async function createEvent(input: EventInput, managerId: string): Promise
 
 export async function updateEvent(id: string, input: EventInput, actorId: string, isAdmin: boolean): Promise<EventRecord> {
   const ref = db.collection('events').doc(id);
+  // Expiry is on demand (no timer): abandoned holds must not count as active reservations or reserved seats here.
+  await releaseExpiredHolds(id);
   return db.runTransaction(async tx => {
     const doc = await tx.get(ref);
     if (!doc.exists) throw new ApiError(404, 'Nie znaleziono wydarzenia.', 'NOT_FOUND');
@@ -78,6 +81,8 @@ export async function updateEvent(id: string, input: EventInput, actorId: string
 
 export async function deleteEvent(id: string, actorId: string, isAdmin: boolean): Promise<void> {
   const ref = db.collection('events').doc(id);
+  // An abandoned, expired hold must not block deletion (there is no background sweeper).
+  await releaseExpiredHolds(id);
   await db.runTransaction(async tx => {
     const doc = await tx.get(ref);
     if (!doc.exists) throw new ApiError(404, 'Nie znaleziono wydarzenia.', 'NOT_FOUND');
@@ -85,6 +90,7 @@ export async function deleteEvent(id: string, actorId: string, isAdmin: boolean)
     if (!isAdmin && current.managerId !== actorId) throw new ApiError(403, 'Możesz usuwać tylko swoje wydarzenia.', 'FORBIDDEN');
     const active = await tx.get(db.collection('reservations').where('eventId', '==', id).where('status', 'in', ['PENDING_PAYMENT', 'CONFIRMED']));
     if (!active.empty) throw new ApiError(409, 'Nie można usunąć wydarzenia z aktywnymi rezerwacjami.', 'ACTIVE_RESERVATIONS');
+    tx.delete(seatStateRef(id));
     tx.delete(ref);
   });
 }

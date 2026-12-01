@@ -18,11 +18,13 @@ for (const reservation of reservationSnapshot.docs) {
 }
 const idempotency = await db.collection('idempotencyKeys').where('eventId', '==', eventId).get();
 for (const key of idempotency.docs) { batch.delete(key.ref); writes++; await commitIfFull(); }
+// Seat locks: the current single seat-state document, plus per-seat documents left by older versions.
 const seatLocks = await db.collection('events').doc(eventId).collection('seats').get();
 for (const lock of seatLocks.docs) { batch.delete(lock.ref); writes++; await commitIfFull(); }
+batch.delete(db.collection('events').doc(eventId).collection('seatState').doc('current')); writes++; await commitIfFull();
 await Promise.all(batches);
 const now = new Date().toISOString();
 const event = db.collection('events').doc(eventId);
 await event.set({ id: eventId, title: fixture.title, titleNormalized: fixture.title.toLocaleLowerCase('pl-PL'), description: fixture.description, category: 'Technologia', date: new Date(Date.now() + fixture.days * 86_400_000).toISOString(), location: 'Emulator TicketMaestro', imageUrl: '', capacity: fixture.capacity, available: fixture.capacity, reserved: 0, price: fixture.price, ...(fixture.seatMap ? { seatMap: fixture.seatMap } : {}), status: 'PUBLISHED', managerId: 'load-fixture', createdAt: now, updatedAt: now, seedKey: 'ticket-maestro-load-fixture-v1' });
 if (writes) await batch.commit();
-console.log(`Load fixture reset. Removed ${reservationIds.length} prior reservations and ${seatLocks.size} seat locks; event ${eventId} has ${fixture.capacity} available tickets.`);
+console.log(`Load fixture reset. Removed ${reservationIds.length} prior reservations and all seat locks; event ${eventId} has ${fixture.capacity} available tickets.`);

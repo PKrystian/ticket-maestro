@@ -1,6 +1,7 @@
 import { beforeAll, afterAll, describe, expect, it } from 'vitest';
 import type { Express } from 'express';
 import type { SeatMap } from '@ticket-maestro/shared';
+import { FieldPath } from 'firebase-admin/firestore';
 
 const authHost = process.env.FIREBASE_AUTH_EMULATOR_HOST;
 const firestoreHost = process.env.FIRESTORE_EMULATOR_HOST;
@@ -8,7 +9,6 @@ const enabled = Boolean(authHost && firestoreHost);
 let app: Express;
 let db: typeof import('../../src/firebase.js').db;
 let request: typeof import('supertest').default;
-let expireStaleReservations: typeof import('../../src/services/reservations.js').expireStaleReservations;
 const runId = `seats-${Date.now()}`;
 const fixtures: string[] = [];
 const seatMap: SeatMap = { stageLabel: 'SCENA', sections: [{ id: 'P', name: 'Parter', rows: 2, seatsPerRow: 10, tier: 0 }, { id: 'B', name: 'Balkon', rows: 1, seatsPerRow: 10, tier: 1 }] };
@@ -33,7 +33,6 @@ describe.skipIf(!enabled)('numbered seating integration (requires local Firebase
     process.env.EMAIL_MODE = 'simulation';
     ({ db } = await import('../../src/firebase.js'));
     ({ app } = await import('../../src/app.js'));
-    ({ expireStaleReservations } = await import('../../src/services/reservations.js'));
     request = (await import('supertest')).default;
     tokens.push(...await Promise.all(Array.from({ length: 12 }, (_, index) => createToken(index))));
   }, 120_000);
@@ -53,6 +52,7 @@ describe.skipIf(!enabled)('numbered seating integration (requires local Firebase
         batch.delete(row.ref); batch.delete(db.collection('emailJobs').doc(row.id));
       }
       for (const doc of [...keys.docs, ...locks.docs]) batch.delete(doc.ref);
+      batch.delete(db.collection('events').doc(fixtureId).collection('seatState').doc('current'));
       batch.delete(db.collection('events').doc(fixtureId));
       await batch.commit();
     }
@@ -72,8 +72,12 @@ describe.skipIf(!enabled)('numbered seating integration (requires local Firebase
     const past = new Date(Date.now() - 1000).toISOString();
     const reservation = await db.collection('reservations').doc(reservationId).get();
     await reservation.ref.update({ expiresAt: past });
-    for (const seat of (reservation.get('seats') ?? []) as string[]) await db.collection('events').doc(String(reservation.get('eventId'))).collection('seats').doc(seat).update({ expiresAt: past });
+    const state = seatState(String(reservation.get('eventId')));
+    for (const seat of (reservation.get('seats') ?? []) as string[]) await state.update(new FieldPath('seats', seat, 'e'), past);
   }
+  /** All seat locks of an event live in one document. */
+  const seatState = (eventId: string) => db.collection('events').doc(eventId).collection('seatState').doc('current');
+  const locksOf = async (eventId: string) => ((await seatState(eventId).get()).get('seats') ?? {}) as Record<string, { r: string; s: string; e?: string }>;
 
   it('serves the hall plan, validates seat requests and holds the chosen seats with the counter', async () => {
     const id = await seatedEvent('basic');
@@ -136,8 +140,8 @@ describe.skipIf(!enabled)('numbered seating integration (requires local Firebase
     const plan = await seatsOf(id);
     expect(plan.taken.sort()).toEqual([...allSeats].sort());
     expect(await counter(id)).toEqual({ available: 30 - allSeats.length, reserved: allSeats.length });
-    const locks = await db.collection('events').doc(id).collection('seats').get();
-    expect(locks.size).toBe(allSeats.length);
+    const locks = await locksOf(id);
+    expect(Object.keys(locks).sort()).toEqual([...allSeats].sort());
   }, RACE_TIMEOUT);
 
   it('releases seats on cancellation and on failed checkout, and sells them on checkout', async () => {
@@ -159,8 +163,8 @@ describe.skipIf(!enabled)('numbered seating integration (requires local Firebase
     const tickets = await request(app).get(`/api/reservations/${third.body.reservation.id}/tickets`).set('authorization', `Bearer ${tokens[2]!}`);
     expect(tickets.body.map((ticket: { seat: string }) => ticket.seat).sort()).toEqual(['B-1-10', 'P-1-1']);
     expect(tickets.body.every((ticket: { seatLabel?: string }) => Boolean(ticket.seatLabel))).toBe(true);
-    const lock = await db.collection('events').doc(id).collection('seats').doc('P-1-1').get();
-    expect(lock.get('status')).toBe('SOLD'); expect(lock.get('expiresAt')).toBeUndefined();
+    const lock = (await locksOf(id))['P-1-1']!;
+    expect(lock.s).toBe('SOLD'); expect(lock.e).toBeUndefined(); expect(lock.r).toBe(third.body.reservation.id);
     expect((await book(id, tokens[3]!, 'life-4', { seats: ['P-1-1'] })).body.error).toBe('SEATS_TAKEN');
 
     expect((await request(app).post(`/api/reservations/${third.body.reservation.id}/cancel`).set('authorization', `Bearer ${tokens[2]!}`)).status).toBe(200);
@@ -186,25 +190,37 @@ describe.skipIf(!enabled)('numbered seating integration (requires local Firebase
     expect(await counter(id)).toEqual({ available: 29, reserved: 1 });
   }, RACE_TIMEOUT);
 
-  it('sweeps expired holds back into the pool and shows them as expired', async () => {
-    const seated = await seatedEvent('sweep');
-    const ga = await seatedEvent('sweep-ga', null);
-    const seatHold = await book(seated, tokens[0]!, 'sweep-seat', { seats: ['B-1-1'] });
-    const gaHold = await book(ga, tokens[0]!, 'sweep-ga', { quantity: 3 });
-    expect(await counter(ga)).toEqual({ available: 7, reserved: 3 });
+  it('releases expired holds on demand: in reserve(), on the availability check and in the reservation list', async () => {
+    const ga = await seatedEvent('expire-ga', null);
+    const first = await book(ga, tokens[0]!, 'exp-ga-1', { quantity: 3 });
+    const second = await book(ga, tokens[1]!, 'exp-ga-2', { quantity: 5 });
+    await book(ga, tokens[3]!, 'exp-ga-3', { quantity: 2 });
+    expect(await counter(ga)).toEqual({ available: 0, reserved: 10 });
+    await expireNow(first.body.reservation.id);
+
+    // No background job: the next booking finds the pool short and releases the expired hold itself.
+    const next = await book(ga, tokens[2]!, 'exp-ga-next', { quantity: 3 });
+    expect(next.status).toBe(201);
+    expect((await db.collection('reservations').doc(first.body.reservation.id).get()).get('status')).toBe('EXPIRED');
+    expect(await counter(ga)).toEqual({ available: 0, reserved: 10 });
+
+    // A nearly sold-out event releases expired holds when its availability is read, so it is not shown as sold out.
+    await expireNow(second.body.reservation.id);
+    const availability = await request(app).get(`/api/events/${ga}/availability`);
+    expect(availability.body.available).toBe(5);
+    expect((await db.collection('reservations').doc(second.body.reservation.id).get()).get('status')).toBe('EXPIRED');
+
+    // Seated: the reservation list expires the hold and frees its seat in the seat-state document.
+    const seated = await seatedEvent('expire-seated');
+    const seatHold = await book(seated, tokens[0]!, 'exp-seat', { seats: ['B-1-1'] });
     await expireNow(seatHold.body.reservation.id);
-    await expireNow(gaHold.body.reservation.id);
-
-    expect(await expireStaleReservations()).toBeGreaterThanOrEqual(2);
-    expect(await counter(ga)).toEqual({ available: 10, reserved: 0 });
-    expect(await counter(seated)).toEqual({ available: 30, reserved: 0 });
-    expect((await db.collection('events').doc(seated).collection('seats').get()).size).toBe(0);
-
     const list = await request(app).get('/api/reservations').set('authorization', `Bearer ${tokens[0]!}`);
     const statuses = new Map(list.body.map((row: { id: string; status: string }) => [row.id, row.status]));
-    expect(statuses.get(gaHold.body.reservation.id)).toBe('EXPIRED');
     expect(statuses.get(seatHold.body.reservation.id)).toBe('EXPIRED');
-    expect((await request(app).post(`/api/reservations/${gaHold.body.reservation.id}/cancel`).set('authorization', `Bearer ${tokens[0]!}`)).body.error).toBe('RESERVATION_EXPIRED');
+    expect(statuses.get(first.body.reservation.id)).toBe('EXPIRED');
+    expect(await counter(seated)).toEqual({ available: 30, reserved: 0 });
+    expect(await locksOf(seated)).toEqual({});
+    expect((await request(app).post(`/api/reservations/${seatHold.body.reservation.id}/cancel`).set('authorization', `Bearer ${tokens[0]!}`)).body.error).toBe('RESERVATION_EXPIRED');
   }, RACE_TIMEOUT);
 
   it('prices seats by section, keeps the total on the reservation and tickets, and reports sales to the organizer', async () => {
@@ -240,6 +256,34 @@ describe.skipIf(!enabled)('numbered seating integration (requires local Firebase
     const response = await book(id, tokens[7]!, 'plural', { quantity: 5 });
     expect(response.status).toBe(409);
     expect(response.body.message).toBe('Pozostały tylko 4 bilety.');
+  }, RACE_TIMEOUT);
+
+  it('does not let an abandoned, expired hold block the organizer or inflate the stats', async () => {
+    const manager = tokens[8]!;
+    const managerUid = (await (await import('../../src/firebase.js')).auth.verifyIdToken(manager)).uid;
+    await db.collection('users').doc(managerUid).update({ role: 'MANAGER' });
+    const id = await seatedEvent('abandoned');
+    await db.collection('events').doc(id).update({ managerId: managerUid });
+    const hold = await book(id, tokens[9]!, 'abandoned', { seats: ['P-1-3', 'P-1-4'] });
+    expect(hold.status).toBe(201);
+
+    // While the hold is valid the event is protected.
+    expect((await request(app).delete(`/api/events/${id}`).set('authorization', `Bearer ${manager}`)).status).toBe(409);
+    await expireNow(hold.body.reservation.id);
+
+    const stats = await request(app).get(`/api/manager/events/${id}/stats`).set('authorization', `Bearer ${manager}`);
+    expect(stats.body.byStatus.PENDING_PAYMENT.reservations).toBe(0);
+    expect(stats.body.byStatus.EXPIRED).toEqual({ reservations: 1, tickets: 2, revenue: 0 });
+    expect(stats.body.seats.held).toEqual([]);
+    expect(stats.body.available).toBe(30);
+
+    // A second abandoned hold, expired, is released by the delete itself; the seat-state document goes too.
+    const again = await book(id, tokens[10]!, 'abandoned-2', { seats: ['B-1-1'] });
+    await expireNow(again.body.reservation.id);
+    expect((await request(app).delete(`/api/events/${id}`).set('authorization', `Bearer ${manager}`)).status).toBe(204);
+    expect((await db.collection('reservations').doc(again.body.reservation.id).get()).get('status')).toBe('EXPIRED');
+    expect((await db.collection('events').doc(id).get()).exists).toBe(false);
+    expect((await seatState(id).get()).exists).toBe(false);
   }, RACE_TIMEOUT);
 });
 

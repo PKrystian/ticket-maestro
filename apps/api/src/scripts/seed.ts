@@ -75,6 +75,21 @@ for (const { id, input } of demoEvents) {
   }
 }
 
+// Older versions stored one document per locked seat (events/{id}/seats/{seatId}). Move such locks into
+// the single seat-state document so existing local reservations keep their seats. Idempotent.
+for (const { id, input } of demoEvents) {
+  if (!input.seatMap) continue;
+  const legacy = await db.collection('events').doc(id).collection('seats').get();
+  if (legacy.empty) continue;
+  const state = db.collection('events').doc(id).collection('seatState').doc('current');
+  const current = (await state.get()).get('seats') ?? {};
+  const migrated = Object.fromEntries(legacy.docs.filter(doc => !current[doc.id]).map(doc => [doc.id, { r: String(doc.get('reservationId')), s: doc.get('status') === 'SOLD' ? 'SOLD' : 'HELD', ...(doc.get('status') === 'SOLD' ? {} : { e: String(doc.get('expiresAt') ?? '') }) }]));
+  const batch = db.batch();
+  batch.set(state, { seats: migrated, updatedAt: new Date().toISOString() }, { merge: true });
+  for (const doc of legacy.docs) batch.delete(doc.ref);
+  await batch.commit();
+}
+
 if (process.argv.includes('--large')) {
   const count = 10_000 - demoEvents.length;
   for (let offset = 0; offset < count; offset += 400) {

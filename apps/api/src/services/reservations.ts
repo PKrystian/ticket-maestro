@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { AggregateField, FieldValue, type DocumentData, type DocumentReference, type Transaction } from 'firebase-admin/firestore';
+import { AggregateField, FieldValue, type DocumentData, type Transaction } from 'firebase-admin/firestore';
 import { findSeat, remainingTicketsMessage, seatLabel, seatPrice, sortSeatIds, type EventStats, type ReservationInput, type ReservationStatus, type ReservationRecord, type SeatAvailability, type SeatMap, type TicketRecord } from '@ticket-maestro/shared';
 import { db } from '../firebase.js';
 import { ApiError } from '../errors.js';
@@ -15,17 +15,32 @@ function idempotencyDocId(uid: string, key: string) {
 }
 
 /**
- * Seat locks live in `events/{eventId}/seats/{seatId}` and exist only while a seat is held or sold.
- * A lock is written in the same transaction that reads and updates the event counter, so a seat can
- * never belong to two active reservations and the counter always matches the locks.
+ * All seat locks of an event live in ONE document, `events/{eventId}/seatState/current`, as a map
+ * `seats: { [seatId]: { r: reservationId, s: 'HELD' | 'SOLD', e?: expiresAt } }`. Only held/sold seats
+ * appear in the map. Reading the hall plan costs one document read, and every reservation transaction
+ * reads and writes this map together with the event counter, so a seat can never belong to two active
+ * reservations and the counter always matches the locks. (A 5,000-seat hall stays far below 1 MiB.)
  */
-export function seatRef(eventId: string, id: string) { return db.collection('events').doc(eventId).collection('seats').doc(id); }
+export const seatStateRef = (eventId: string) => db.collection('events').doc(eventId).collection('seatState').doc('current');
 const reservationRef = (id: string) => db.collection('reservations').doc(id);
+/** Unpaid reservations of one event whose hold has expired (index: eventId + status + expiresAt). */
+const expiredHoldsQuery = (eventId: string, nowIso: string, limit: number) => db.collection('reservations').where('eventId', '==', eventId).where('status', '==', 'PENDING_PAYMENT').where('expiresAt', '<=', nowIso).limit(limit);
+const EXPIRY_BATCH = 20;
 
-interface SeatLock { eventId: string; reservationId: string; userId: string; status: 'HELD' | 'SOLD'; expiresAt?: string; updatedAt: string }
+interface SeatLock { r: string; s: 'HELD' | 'SOLD'; e?: string }
+type SeatLocks = Record<string, SeatLock>;
+/** Pending changes to the seat map: a new lock, or FieldValue.delete() to free the seat. */
+type SeatChanges = Record<string, SeatLock | FieldValue>;
 
-function seatIsActive(lock: DocumentData, nowIso: string): boolean {
-  return lock.status === 'SOLD' || (lock.status === 'HELD' && String(lock.expiresAt ?? '') > nowIso);
+async function readSeatLocks(tx: Transaction, eventId: string): Promise<SeatLocks> {
+  const doc = await tx.get(seatStateRef(eventId));
+  return (doc.get('seats') ?? {}) as SeatLocks;
+}
+function writeSeatChanges(tx: Transaction, eventId: string, changes: SeatChanges, now: string) {
+  if (Object.keys(changes).length) tx.set(seatStateRef(eventId), { seats: changes, updatedAt: now }, { merge: true });
+}
+function lockIsActive(lock: SeatLock | undefined, nowIso: string): boolean {
+  return Boolean(lock) && (lock!.s === 'SOLD' || (lock!.s === 'HELD' && String(lock!.e ?? '') > nowIso));
 }
 export function isExpiredHold(reservation: Pick<ReservationRecord, 'status' | 'expiresAt'>, nowIso = new Date().toISOString()): boolean {
   return reservation.status === 'PENDING_PAYMENT' && Boolean(reservation.expiresAt) && reservation.expiresAt! <= nowIso;
@@ -33,17 +48,9 @@ export function isExpiredHold(reservation: Pick<ReservationRecord, 'status' | 'e
 function releasedInventory(event: DocumentData, quantity: number) {
   return { available: Math.min(Number(event.capacity), Number(event.available) + quantity), reserved: Math.max(0, Number(event.reserved) - quantity) };
 }
-
-interface SeatRelease { reservation: ReservationRecord; lockRefs: DocumentReference[] }
-/** Transaction read phase: find the seat locks still owned by a reservation. */
-async function readSeatRelease(tx: Transaction, reservation: ReservationRecord): Promise<SeatRelease> {
-  const docs = await Promise.all((reservation.seats ?? []).map(id => tx.get(seatRef(reservation.eventId, id))));
-  return { reservation, lockRefs: docs.filter(doc => doc.exists && doc.get('reservationId') === reservation.id).map(doc => doc.ref) };
-}
-/** Transaction write phase: drop the locks (except those being re-locked) and update the reservation. */
-function writeSeatRelease(tx: Transaction, release: SeatRelease, update: Partial<ReservationRecord>, keep: ReadonlySet<string> = new Set()) {
-  for (const ref of release.lockRefs) if (!keep.has(ref.id)) tx.delete(ref);
-  tx.update(reservationRef(release.reservation.id), update);
+/** Frees the seats a reservation still owns (seats in `keep` are being re-locked by the caller). */
+function releaseSeats(locks: SeatLocks, reservation: ReservationRecord, changes: SeatChanges, keep: ReadonlySet<string> = new Set()) {
+  for (const id of reservation.seats ?? []) if (locks[id]?.r === reservation.id && !keep.has(id)) changes[id] = FieldValue.delete();
 }
 
 function sameSeats(left: readonly string[] | undefined, right: readonly string[] | undefined) {
@@ -76,34 +83,38 @@ export async function reserve(eventId: string, user: { uid: string; email: strin
     if (!seatMap && requestedSeats) throw new ApiError(400, 'To wydarzenie nie ma miejsc numerowanych.', 'SEATS_NOT_SUPPORTED');
 
     const nowMs = Date.now(); const now = new Date(nowMs).toISOString();
-    let available = Number(event.available);
-    let reserved = Number(event.reserved);
+    const locks: SeatLocks = seatMap ? await readSeatLocks(tx, eventId) : {};
     let seats: string[] | undefined;
-    const takeovers: SeatRelease[] = [];
+    /** Expired unpaid reservations released in this transaction (expiry happens here, not in a background job). */
+    const expiring = new Map<string, ReservationRecord>();
     if (seatMap && requestedSeats) {
       const invalid = requestedSeats.filter(id => !findSeat(seatMap, id));
       if (invalid.length) throw new ApiError(400, 'Wybrane miejsca nie istnieją na planie sali.', 'INVALID_SEATS', { seats: invalid });
       seats = sortSeatIds(seatMap, requestedSeats);
-      const locks = await Promise.all(seats.map(id => tx.get(seatRef(eventId, id))));
-      const taken: string[] = []; const staleOwners = new Set<string>();
-      for (const lock of locks) {
-        if (!lock.exists) continue;
-        if (seatIsActive(lock.data()!, now)) taken.push(lock.id); else staleOwners.add(String(lock.get('reservationId')));
-      }
+      const taken = seats.filter(id => lockIsActive(locks[id], now));
       if (taken.length) {
         const labels = taken.map(id => seatLabel(seatMap, id)).join('; ');
         throw new ApiError(409, taken.length === 1 ? `Miejsce ${labels} zostało już zajęte. Wybierz inne.` : `Te miejsca zostały już zajęte: ${labels}. Wybierz inne.`, 'SEATS_TAKEN', { seats: taken });
       }
-      // A lock left by an expired, unpaid reservation is taken over: that reservation expires in this transaction.
-      const owners = await Promise.all([...staleOwners].map(id => tx.get(reservationRef(id))));
+      // A seat held by an expired, unpaid reservation is taken over: that reservation expires here.
+      const staleOwners = [...new Set(seats.map(id => locks[id]?.r).filter((id): id is string => Boolean(id)))];
+      const owners = await Promise.all(staleOwners.map(id => tx.get(reservationRef(id))));
       for (const owner of owners) {
         if (!owner.exists) continue;
         const record = asReservation(owner.id, owner.data()!);
-        if (record.eventId === eventId && isExpiredHold(record, now)) takeovers.push(await readSeatRelease(tx, record));
+        if (record.eventId === eventId && isExpiredHold(record, now)) expiring.set(record.id, record);
       }
-      for (const takeover of takeovers) { available += takeover.reservation.quantity; reserved -= takeover.reservation.quantity; }
-      available = Math.min(Number(event.capacity), available); reserved = Math.max(0, reserved);
     }
+    const releasedQuantity = () => [...expiring.values()].reduce((sum, record) => sum + record.quantity, 0);
+    // Not enough left in the pool: release this event's expired holds before saying no.
+    if (Number(event.available) + releasedQuantity() < quantity) {
+      const stale = await tx.get(expiredHoldsQuery(eventId, now, EXPIRY_BATCH));
+      for (const doc of stale.docs) {
+        const record = asReservation(doc.id, doc.data());
+        if (isExpiredHold(record, now)) expiring.set(record.id, record);
+      }
+    }
+    const { available, reserved } = releasedInventory(event, releasedQuantity());
     if (available < quantity) throw new ApiError(409, remainingTicketsMessage(available), 'INSUFFICIENT_INVENTORY');
 
     const expiresAt = new Date(nowMs + config.reservationHoldMs).toISOString();
@@ -116,13 +127,15 @@ export async function reserve(eventId: string, user: { uid: string; email: strin
       unitPrices, totalPrice: unitPrices.reduce((sum, price) => sum + price, 0),
       ...(seats && seatMap ? { seats, seatLabels: seats.map(id => seatLabel(seatMap, id)) } : {})
     };
+    const changes: SeatChanges = {};
     const relocked = new Set(seats ?? []);
-    for (const takeover of takeovers) writeSeatRelease(tx, takeover, { status: 'EXPIRED', updatedAt: now }, relocked);
-    tx.update(eventRef, { available: available - quantity, reserved: reserved + quantity, updatedAt: now });
-    for (const id of seats ?? []) {
-      const lock: SeatLock = { eventId, reservationId: reservation.id, userId: user.uid, status: 'HELD', expiresAt, updatedAt: now };
-      tx.set(seatRef(eventId, id), lock);
+    for (const record of expiring.values()) {
+      releaseSeats(locks, record, changes, relocked);
+      tx.update(reservationRef(record.id), { status: 'EXPIRED', updatedAt: now });
     }
+    for (const id of seats ?? []) changes[id] = { r: reservation.id, s: 'HELD', e: expiresAt };
+    writeSeatChanges(tx, eventId, changes, now);
+    tx.update(eventRef, { available: available - quantity, reserved: reserved + quantity, updatedAt: now });
     tx.create(newReservationRef, reservation);
     tx.create(keyRef, { userId: user.uid, reservationId: reservation.id, eventId, quantity, ...(seats ? { seats } : {}), createdAt: now });
     return { reservation, replayed: false };
@@ -130,13 +143,14 @@ export async function reserve(eventId: string, user: { uid: string; email: strin
 }
 
 export async function getSeatAvailability(eventId: string): Promise<SeatAvailability> {
-  const eventDoc = await db.collection('events').doc(eventId).get();
+  const eventRef = db.collection('events').doc(eventId);
+  const [eventDoc, stateDoc] = await Promise.all([eventRef.get(), seatStateRef(eventId).get()]);
   if (!eventDoc.exists || eventDoc.get('status') !== 'PUBLISHED') throw new ApiError(404, 'Nie znaleziono wydarzenia.', 'NOT_FOUND');
   const seatMap = eventDoc.get('seatMap') as SeatMap | undefined;
   if (!seatMap) throw new ApiError(404, 'To wydarzenie nie ma planu sali.', 'SEAT_MAP_NOT_FOUND');
   const now = new Date().toISOString();
-  const locks = await eventDoc.ref.collection('seats').select('status', 'expiresAt').get();
-  const taken = locks.docs.filter(lock => seatIsActive(lock.data(), now)).map(lock => lock.id);
+  const locks = (stateDoc.get('seats') ?? {}) as SeatLocks;
+  const taken = Object.keys(locks).filter(id => lockIsActive(locks[id], now));
   const capacity = Number(eventDoc.get('capacity'));
   return { eventId, seatMap, taken, available: Math.max(0, capacity - taken.length), capacity, checkedAt: now };
 }
@@ -150,19 +164,38 @@ export async function expireReservation(id: string): Promise<boolean> {
     const now = new Date().toISOString();
     if (!isExpiredHold(current, now)) return false;
     const eventRef = db.collection('events').doc(current.eventId);
-    const [eventDoc, release] = await Promise.all([tx.get(eventRef), readSeatRelease(tx, current)]);
+    const [eventDoc, locks] = await Promise.all([tx.get(eventRef), current.seats?.length ? readSeatLocks(tx, current.eventId) : Promise.resolve({} as SeatLocks)]);
     if (eventDoc.exists) tx.update(eventRef, { ...releasedInventory(eventDoc.data()!, current.quantity), updatedAt: now });
-    writeSeatRelease(tx, release, { status: 'EXPIRED', updatedAt: now });
+    const changes: SeatChanges = {};
+    releaseSeats(locks, current, changes);
+    writeSeatChanges(tx, current.eventId, changes, now);
+    tx.update(reservationRef(id), { status: 'EXPIRED', updatedAt: now });
     return true;
   });
 }
 
-/** Sweeps expired unpaid reservations so ticket-pool events get their counter back without a new booking. */
-export async function expireStaleReservations(limit = 100): Promise<number> {
-  const now = new Date().toISOString();
-  const stale = await db.collection('reservations').where('status', '==', 'PENDING_PAYMENT').where('expiresAt', '<=', now).orderBy('expiresAt', 'asc').limit(limit).get();
-  const results = await Promise.all(stale.docs.map(doc => expireReservation(doc.id).catch(() => false)));
-  return results.filter(Boolean).length;
+/**
+ * Releases expired holds of one event on demand (used when the event looks nearly sold out, so a
+ * pool event does not stay "sold out" while its holds have already expired). One cheap query when
+ * there is nothing to release; no background timer is needed.
+ */
+export async function releaseExpiredHolds(eventId: string): Promise<number> {
+  const probe = await expiredHoldsQuery(eventId, new Date().toISOString(), 1).get();
+  if (probe.empty) return 0;
+  return trackedTransaction('expire', async tx => {
+    const now = new Date().toISOString();
+    const eventRef = db.collection('events').doc(eventId);
+    const [eventDoc, stale] = await Promise.all([tx.get(eventRef), tx.get(expiredHoldsQuery(eventId, now, EXPIRY_BATCH))]);
+    if (!eventDoc.exists) return 0;
+    const records = stale.docs.map(doc => asReservation(doc.id, doc.data())).filter(record => isExpiredHold(record, now));
+    if (!records.length) return 0;
+    const locks = eventDoc.get('seatMap') ? await readSeatLocks(tx, eventId) : {};
+    const changes: SeatChanges = {};
+    for (const record of records) { releaseSeats(locks, record, changes); tx.update(reservationRef(record.id), { status: 'EXPIRED', updatedAt: now }); }
+    writeSeatChanges(tx, eventId, changes, now);
+    tx.update(eventRef, { ...releasedInventory(eventDoc.data()!, records.reduce((sum, record) => sum + record.quantity, 0)), updatedAt: now });
+    return records.length;
+  });
 }
 
 export async function listReservations(userId: string): Promise<ReservationRecord[]> {
@@ -170,7 +203,8 @@ export async function listReservations(userId: string): Promise<ReservationRecor
   const now = new Date().toISOString();
   const records = result.docs.map(doc => asReservation(doc.id, doc.data()));
   const expired = records.filter(record => isExpiredHold(record, now));
-  if (expired.length) await Promise.all(expired.map(record => expireReservation(record.id)));
+  // Best effort: a failed release must not turn the whole list into a 500 (the next booking retries it).
+  if (expired.length) await Promise.all(expired.map(record => expireReservation(record.id).catch(() => false)));
   return records.map(record => isExpiredHold(record, now) ? { ...record, status: 'EXPIRED' as const, updatedAt: now } : record);
 }
 
@@ -186,18 +220,22 @@ export async function checkout(id: string, userId: string, forceFailure = false)
     if (current.status !== 'PENDING_PAYMENT') throw new ApiError(409, 'Ta rezerwacja nie oczekuje na płatność.', 'CHECKOUT_NOT_AVAILABLE');
     const now = new Date().toISOString();
     const eventRef = db.collection('events').doc(current.eventId);
+    const seats = current.seats ?? [];
+    const locks: SeatLocks = seats.length ? await readSeatLocks(tx, current.eventId) : {};
     if (forceFailure || isExpiredHold(current, now)) {
-      const [eventDoc, release] = await Promise.all([tx.get(eventRef), readSeatRelease(tx, current)]);
+      const eventDoc = await tx.get(eventRef);
       if (!eventDoc.exists) throw new ApiError(500, 'Nie można zwolnić biletów rezerwacji.', 'EVENT_MISSING');
       tx.update(eventRef, { ...releasedInventory(eventDoc.data()!, current.quantity), updatedAt: now });
       const status = isExpiredHold(current, now) ? 'EXPIRED' as const : 'PAYMENT_FAILED' as const;
-      writeSeatRelease(tx, release, { status, updatedAt: now });
+      const changes: SeatChanges = {};
+      releaseSeats(locks, current, changes);
+      writeSeatChanges(tx, current.eventId, changes, now);
+      tx.update(ref, { status, updatedAt: now });
       return { reservation: { ...current, status, updatedAt: now }, failed: status === 'PAYMENT_FAILED', expired: status === 'EXPIRED' };
     }
-    const seats = current.seats ?? [];
-    const locks = await Promise.all(seats.map(seat => tx.get(seatRef(current.eventId, seat))));
-    if (locks.some(lock => !lock.exists || lock.get('reservationId') !== id)) throw new ApiError(409, 'Wybrane miejsca nie są już zarezerwowane dla Ciebie. Wybierz je ponownie.', 'SEATS_LOST');
-    for (const lock of locks) tx.update(lock.ref, { status: 'SOLD', expiresAt: FieldValue.delete(), updatedAt: now });
+    if (seats.some(seat => locks[seat]?.r !== id)) throw new ApiError(409, 'Wybrane miejsca nie są już zarezerwowane dla Ciebie. Wybierz je ponownie.', 'SEATS_LOST');
+    // Merge writes are deep: drop the expiry field explicitly when a hold becomes a sale.
+    writeSeatChanges(tx, current.eventId, Object.fromEntries(seats.map(seat => [seat, { r: id, s: 'SOLD' as const, e: FieldValue.delete() } as unknown as SeatLock])), now);
     const tickets: TicketRecord[] = Array.from({ length: current.quantity }, (_, index) => ({
       id: randomUUID(), reservationId: id, eventId: current.eventId, ownerId: current.userId,
       code: `TM-${randomUUID().replaceAll('-', '').slice(0, 12).toUpperCase()}`, createdAt: now,
@@ -235,7 +273,7 @@ export async function cancelReservation(id: string, userId: string): Promise<Res
     if (new Date(current.eventDate).getTime() <= Date.now()) throw new ApiError(409, 'Nie można anulować rezerwacji po rozpoczęciu wydarzenia.', 'EVENT_PAST');
     const eventRef = db.collection('events').doc(current.eventId);
     const emailJobRef = db.collection('emailJobs').doc(id);
-    const [eventDoc, emailJobDoc, release, ...ticketDocs] = await Promise.all([tx.get(eventRef), tx.get(emailJobRef), readSeatRelease(tx, current), ...current.ticketIds.map(ticketId => tx.get(db.collection('tickets').doc(ticketId)))]);
+    const [eventDoc, emailJobDoc, locks, ...ticketDocs] = await Promise.all([tx.get(eventRef), tx.get(emailJobRef), current.seats?.length ? readSeatLocks(tx, current.eventId) : Promise.resolve({} as SeatLocks), ...current.ticketIds.map(ticketId => tx.get(db.collection('tickets').doc(ticketId)))]);
     if (!eventDoc.exists) throw new ApiError(500, 'Nie można zwolnić biletów rezerwacji.', 'EVENT_MISSING');
     if (emailJobDoc.exists && emailJobDoc.get('status') === 'PROCESSING') throw new ApiError(409, 'Potwierdzenie jest właśnie wysyłane. Spróbuj anulować za chwilę.', 'EMAIL_IN_PROGRESS');
     const event = eventDoc.data()!;
@@ -243,7 +281,10 @@ export async function cancelReservation(id: string, userId: string): Promise<Res
     const emailStatus = emailJobDoc.exists && ['QUEUED', 'FAILED'].includes(String(emailJobDoc.get('status'))) ? 'NOT_REQUESTED' : current.emailStatus;
     const cancelled: ReservationRecord = { ...current, status: 'CANCELLED', emailStatus, updatedAt: now };
     tx.update(eventRef, { ...releasedInventory(event, current.quantity), updatedAt: now });
-    writeSeatRelease(tx, release, { status: cancelled.status, updatedAt: cancelled.updatedAt });
+    const changes: SeatChanges = {};
+    releaseSeats(locks as SeatLocks, current, changes);
+    writeSeatChanges(tx, current.eventId, changes, now);
+    tx.update(ref, { status: cancelled.status, updatedAt: cancelled.updatedAt });
     if (cancelled.emailStatus !== current.emailStatus) tx.update(ref, { emailStatus: cancelled.emailStatus });
     if (emailJobDoc.exists && ['QUEUED', 'FAILED'].includes(String(emailJobDoc.get('status')))) tx.update(emailJobRef, { status: 'CANCELLED', updatedAt: now });
     for (const ticketDoc of ticketDocs) if (ticketDoc.exists) tx.update(ticketDoc.ref, { status: 'CANCELLED' });
@@ -290,9 +331,11 @@ export async function retryEmail(id: string, userId: string): Promise<Reservatio
 const STATUSES: ReservationStatus[] = ['PENDING_PAYMENT', 'CONFIRMED', 'CANCELLED', 'PAYMENT_FAILED', 'EXPIRED'];
 /** Sales overview for the organizer: counts/tickets/revenue per status via aggregation queries, plus the seat occupancy. */
 export async function getEventStats(eventId: string, actor: { uid: string; isAdmin: boolean }): Promise<EventStats> {
-  const eventDoc = await db.collection('events').doc(eventId).get();
+  let eventDoc = await db.collection('events').doc(eventId).get();
   if (!eventDoc.exists) throw new ApiError(404, 'Nie znaleziono wydarzenia.', 'NOT_FOUND');
   if (!actor.isAdmin && eventDoc.get('managerId') !== actor.uid) throw new ApiError(403, 'Możesz przeglądać statystyki tylko swoich wydarzeń.', 'FORBIDDEN');
+  // Show expired holds as EXPIRED, not as "waiting for payment" (expiry is on demand, not by a timer).
+  if (await releaseExpiredHolds(eventId) > 0) eventDoc = await db.collection('events').doc(eventId).get();
   const now = new Date().toISOString();
   // Count and sums run as separate aggregations: a combined one may skip documents that lack a summed
   // field (reservations created before prices existed have no `totalPrice`).
@@ -305,11 +348,11 @@ export async function getEventStats(eventId: string, actor: { uid: string; isAdm
   const seatMap = eventDoc.get('seatMap') as SeatMap | undefined;
   let seats: EventStats['seats'];
   if (seatMap) {
-    const locks = await eventDoc.ref.collection('seats').select('status', 'expiresAt').get();
+    const locks = ((await seatStateRef(eventId).get()).get('seats') ?? {}) as SeatLocks;
     seats = { seatMap, sold: [], held: [] };
-    for (const lock of locks.docs) {
-      if (lock.get('status') === 'SOLD') seats.sold.push(lock.id);
-      else if (seatIsActive(lock.data(), now)) seats.held.push(lock.id);
+    for (const [id, lock] of Object.entries(locks)) {
+      if (lock.s === 'SOLD') seats.sold.push(id);
+      else if (lockIsActive(lock, now)) seats.held.push(id);
     }
   }
   return { eventId, capacity: Number(eventDoc.get('capacity')), available: Number(eventDoc.get('available')), reserved: Number(eventDoc.get('reserved')), byStatus, ...(seats ? { seats } : {}), checkedAt: now };

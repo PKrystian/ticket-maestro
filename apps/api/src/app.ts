@@ -7,13 +7,13 @@ import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import pinoHttp from 'pino-http';
 import { z } from 'zod';
-import { eventInputSchema, reservationInputSchema } from '@ticket-maestro/shared';
+import { MAX_TICKETS_PER_RESERVATION, eventInputSchema, reservationInputSchema } from '@ticket-maestro/shared';
 import { config } from './config.js';
 import { db } from './firebase.js';
 import { requireAuth, requireRole } from './auth.js';
 import { ApiError, errorMessage } from './errors.js';
 import { createEvent, deleteEvent, getEvent, listEvents, updateEvent } from './services/events.js';
-import { cancelReservation, checkout, getEventStats, getSeatAvailability, getTickets, listReservations, reserve, retryEmail } from './services/reservations.js';
+import { cancelReservation, checkout, getEventStats, getSeatAvailability, releaseExpiredHolds, getTickets, listReservations, reserve, retryEmail } from './services/reservations.js';
 import { processEmailJob } from './services/emailJobs.js';
 import { metricsMiddleware, recordApiError, renderMetrics, resetMetrics } from './metrics.js';
 import { verifyEmailTaskToken } from './services/email.js';
@@ -93,7 +93,14 @@ app.get('/api/events/:id', async (req, res, next) => {
   catch (error) { next(error); }
 });
 app.get('/api/events/:id/availability', async (req, res, next) => {
-  try { const event = await getEvent(requiredParam(req, 'id')); if (event.status !== 'PUBLISHED') throw new ApiError(404, 'Nie znaleziono wydarzenia.', 'NOT_FOUND'); res.json({ eventId: event.id, available: event.available, capacity: event.capacity, checkedAt: new Date().toISOString() }); }
+  try {
+    const id = requiredParam(req, 'id');
+    let event = await getEvent(id);
+    if (event.status !== 'PUBLISHED') throw new ApiError(404, 'Nie znaleziono wydarzenia.', 'NOT_FOUND');
+    // Nearly sold out: return expired unpaid holds to the pool first, so the page never shows a stale "sold out".
+    if (event.available < MAX_TICKETS_PER_RESERVATION && await releaseExpiredHolds(id) > 0) event = await getEvent(id);
+    res.json({ eventId: event.id, available: event.available, capacity: event.capacity, checkedAt: new Date().toISOString() });
+  }
   catch (error) { next(error); }
 });
 app.get('/api/events/:id/seats', async (req, res, next) => {
