@@ -31,4 +31,25 @@ export function responseCheck(response, name = 'request succeeded') { return che
 export function summary(name) {
   return data => ({ [`tests/performance/results/${name}.json`]: JSON.stringify(data, null, 2), stdout: `k6 ${name} summary written to tests/performance/results/${name}.json\n` });
 }
+/**
+ * Reservation body for any event: `{ quantity }` for general admission, or `{ seats: [...] }` with
+ * randomly chosen free seats for events with numbered seating. Returns null when nothing is free.
+ */
+export function reservationPayload(eventId, count = 1, params = {}) {
+  const response = record(http.get(`${BASE_URL}/api/events/${eventId}/seats`, { ...params, responseCallback: http.expectedStatuses(200, 404) }));
+  if (response.status === 404) return { quantity: count };
+  if (response.status !== 200) return null;
+  const taken = new Set(response.json('taken'));
+  const free = [];
+  for (const section of response.json('seatMap.sections')) {
+    for (let row = 1; row <= section.rows; row++) for (let seat = 1; seat <= section.seatsPerRow; seat++) {
+      const id = `${section.id}-${row}-${seat}`;
+      if (!taken.has(id)) free.push(id);
+    }
+  }
+  if (free.length < count) return null;
+  const seats = [];
+  while (seats.length < count) { const pick = free.splice(Math.floor(Math.random() * free.length), 1)[0]; seats.push(pick); }
+  return { seats };
+}
 export const standardThresholds = { http_req_failed: ['rate<0.02'], http_req_duration: ['p(95)<500', 'p(99)<1000'] };

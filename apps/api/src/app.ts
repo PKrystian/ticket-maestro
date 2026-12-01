@@ -7,14 +7,15 @@ import helmet from 'helmet';
 import rateLimit from 'express-rate-limit';
 import pinoHttp from 'pino-http';
 import { z } from 'zod';
-import { eventInputSchema, reservationInputSchema } from '@ticket-maestro/shared';
+import { MAX_TICKETS_PER_RESERVATION, eventInputSchema, reservationInputSchema } from '@ticket-maestro/shared';
 import { config } from './config.js';
 import { db } from './firebase.js';
 import { requireAuth, requireRole } from './auth.js';
 import { ApiError, errorMessage } from './errors.js';
 import { createEvent, deleteEvent, getEvent, listEvents, updateEvent } from './services/events.js';
-import { cancelReservation, checkout, getTickets, listReservations, reserve, retryEmail } from './services/reservations.js';
+import { cancelReservation, checkout, getEventStats, getSeatAvailability, releaseExpiredHolds, getTickets, listReservations, reserve, retryEmail } from './services/reservations.js';
 import { processEmailJob } from './services/emailJobs.js';
+import { metricsMiddleware, recordApiError, renderMetrics, resetMetrics } from './metrics.js';
 import { verifyEmailTaskToken } from './services/email.js';
 
 const app = express();
@@ -40,16 +41,22 @@ app.use(helmet({
   }
 }));
 app.use(cors({ origin: config.webOrigin.split(',').map(value => value.trim()), credentials: false }));
+app.use(metricsMiddleware);
 app.use(express.json({ limit: '32kb' }));
 app.use(pinoHttp({ redact: ['req.headers.authorization'] }));
 app.use('/api', (_req, res, next) => { res.setHeader('Cache-Control', 'no-store'); next(); });
-app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: 2000, standardHeaders: 'draft-8', legacyHeaders: false }));
+if (config.rateLimitMax > 0) app.use('/api', rateLimit({ windowMs: 15 * 60 * 1000, limit: config.rateLimitMax, standardHeaders: 'draft-8', legacyHeaders: false }));
 if (config.failureInjectionEnabled) app.use('/api', (req, _res, next) => {
   if (req.path === '/admin/failure-injection' || failureInjection.mode === 'none') return next();
   if (failureInjection.mode === 'error') return next(new ApiError(503, 'Symulowana niedostępność bazy danych.', 'SIMULATED_DATABASE_UNAVAILABLE'));
   setTimeout(next, failureInjection.latencyMs);
 });
 
+if (config.metricsEnabled) {
+  app.get('/metrics', (_req, res) => { res.type('text/plain; version=0.0.4').send(renderMetrics()); });
+  // Local convenience: zero the counters right before a load test run.
+  if (!config.production) app.post('/metrics/reset', (_req, res) => { resetMetrics(); res.status(204).end(); });
+}
 app.get('/healthz', (_req, res) => res.json({ status: 'ok' }));
 app.get('/readyz', async (_req, res) => {
   try { await db.collection('events').limit(1).get(); res.json({ status: 'ready' }); }
@@ -86,7 +93,18 @@ app.get('/api/events/:id', async (req, res, next) => {
   catch (error) { next(error); }
 });
 app.get('/api/events/:id/availability', async (req, res, next) => {
-  try { const event = await getEvent(requiredParam(req, 'id')); if (event.status !== 'PUBLISHED') throw new ApiError(404, 'Nie znaleziono wydarzenia.', 'NOT_FOUND'); res.json({ eventId: event.id, available: event.available, capacity: event.capacity, checkedAt: new Date().toISOString() }); }
+  try {
+    const id = requiredParam(req, 'id');
+    let event = await getEvent(id);
+    if (event.status !== 'PUBLISHED') throw new ApiError(404, 'Nie znaleziono wydarzenia.', 'NOT_FOUND');
+    // Nearly sold out: return expired unpaid holds to the pool first, so the page never shows a stale "sold out".
+    if (event.available < MAX_TICKETS_PER_RESERVATION && await releaseExpiredHolds(id) > 0) event = await getEvent(id);
+    res.json({ eventId: event.id, available: event.available, capacity: event.capacity, checkedAt: new Date().toISOString() });
+  }
+  catch (error) { next(error); }
+});
+app.get('/api/events/:id/seats', async (req, res, next) => {
+  try { res.json(await getSeatAvailability(requiredParam(req, 'id'))); }
   catch (error) { next(error); }
 });
 
@@ -105,6 +123,10 @@ app.get('/api/manager/events', requireAuth, requireRole('MANAGER', 'ADMIN'), asy
     res.json({ items: rows.docs.map(doc => ({ id: doc.id, ...doc.data() })), total, page, pageSize, hasMore, ...(hasMore && rows.docs.length ? { nextCursor: rows.docs[rows.docs.length - 1]!.id } : {}) });
   } catch (error) { next(error); }
 });
+app.get('/api/manager/events/:id/stats', requireAuth, requireRole('MANAGER', 'ADMIN'), async (req, res, next) => {
+  try { res.json(await getEventStats(requiredParam(req, 'id'), { uid: req.user!.uid, isAdmin: req.user!.role === 'ADMIN' })); }
+  catch (error) { next(error); }
+});
 app.post('/api/events', requireAuth, requireRole('MANAGER', 'ADMIN'), async (req, res, next) => {
   try { const input = eventInputSchema.parse(req.body); res.status(201).json(await createEvent(input, req.user!.uid)); }
   catch (error) { next(error); }
@@ -120,9 +142,9 @@ app.delete('/api/events/:id', requireAuth, requireRole('MANAGER', 'ADMIN'), asyn
 
 app.post('/api/events/:id/reservations', requireAuth, async (req, res, next) => {
   try {
-    const { quantity } = reservationInputSchema.parse(req.body);
+    const input = reservationInputSchema.parse(req.body);
     const key = req.header('idempotency-key') ?? '';
-    const result = await reserve(requiredParam(req, 'id'), { uid: req.user!.uid, email: req.user!.email }, quantity, key);
+    const result = await reserve(requiredParam(req, 'id'), { uid: req.user!.uid, email: req.user!.email }, input, key);
     res.status(result.replayed ? 200 : 201).json(result);
   } catch (error) { next(error); }
 });
@@ -193,7 +215,8 @@ app.use((error: unknown, req: express.Request, res: express.Response, _next: exp
   const status = apiError?.status ?? (error instanceof z.ZodError ? 400 : 500);
   const message = apiError?.message ?? (error instanceof z.ZodError ? 'Dane formularza są nieprawidłowe.' : 'Wystąpił błąd serwera. Spróbuj ponownie później.');
   if (!apiError && !(error instanceof z.ZodError)) req.log.error({ err: errorMessage(error) }, 'request failed');
-  res.status(status).json({ error: apiError?.code ?? (status === 400 ? 'VALIDATION_ERROR' : 'INTERNAL_ERROR'), message });
+  recordApiError(apiError?.code ?? (status === 400 ? 'VALIDATION_ERROR' : 'INTERNAL_ERROR'));
+  res.status(status).json({ error: apiError?.code ?? (status === 400 ? 'VALIDATION_ERROR' : 'INTERNAL_ERROR'), message, ...(apiError?.details ? { details: apiError.details } : {}) });
 });
 
 export { app };

@@ -1,7 +1,7 @@
 import { check } from 'k6';
 import { Counter } from 'k6/metrics';
 import http from 'k6/http';
-import { BASE_URL, AUTH_EMULATOR_URL, bearer, get, record, summary } from './lib.js';
+import { BASE_URL, AUTH_EMULATOR_URL, get, record, summary } from './lib.js';
 
 const succeeded = new Counter('reservation_successes');
 const conflicts = new Counter('reservation_conflicts');

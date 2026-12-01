@@ -8,6 +8,10 @@
 - Ticket quantity range 1–5 and integer validation.
 - Event capacity, date, and HTTP(S)-only image URL validation.
 - API input contract rejects missing/malformed data.
+- Runtime config: malformed `RATE_LIMIT_MAX`, `RESERVATION_HOLD_SECONDS` or `PORT` stops startup (no silent `NaN`); `RATE_LIMIT_MAX=0` is refused in production.
+- Polish plural forms (`1 bilet`, `4 bilety`, `5 biletów`, inventory messages), seat/section pricing and price formatting.
+- Web: best-available seat search (front row, centre, no aisle crossing, price filter), price tiers and totals.
+- Seat reservation input: 1–5 distinct seat IDs, never mixed with `quantity`; seat maps (unique sections, ≤ 5,000 seats, capacity equals seat count); seat ID parsing, labels and ordering.
 
 ### Firebase emulator integration tests
 
@@ -18,6 +22,8 @@ pnpm test:integration
 ```
 
 The Supertest cases cover unauthorized admin access, 12 simultaneous requests against a 10-ticket event, two requests competing for the final ticket, final inventory consistency, idempotency replay, cancellation ownership/repeat safety, invalid quantity, simulated checkout failure/inventory restoration, email retry failure, and active-event deletion protection. The suite is skipped when either emulator host variable is absent.
+
+`seats.test.ts` covers numbered seating: plan endpoint, validation (`SEATS_REQUIRED`, `INVALID_SEATS`, `SEATS_NOT_SUPPORTED`), idempotent replay with the same seat set, 12 users racing for one seat (exactly one 201, the rest 409 `SEATS_TAKEN`), 12 users racing for overlapping two-seat selections (no seat in two reservations, counter equals seat locks), release on cancel/failed checkout, `SOLD` locks after checkout, takeover of an expired hold by exactly one of five racing users, `RESERVATION_EXPIRED` on late checkout, and on-demand expiry (an expired hold released inside `reserve()` when the pool is short, by the availability check of a nearly sold-out event, and by the reservation list, with seat-map entries removed), and an abandoned expired hold that neither blocks event deletion nor shows as pending in the organizer stats (the seat-state document is deleted with the event). It also checks per-section prices on reservations and tickets, the organizer stats endpoint (ownership check, counts/tickets/revenue per status, sold/held seats) and the inflected shortage message.
 
 Additional behavior exercised by the API and browser paths includes manager/admin route guards, event CRUD safeguards, confirmation job outbox, unique ticket creation, and email delivery status/retry. Run the browser suite for an end-to-end check:
 

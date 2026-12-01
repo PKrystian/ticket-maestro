@@ -1,6 +1,13 @@
 import { FieldPath, type DocumentData } from 'firebase-admin/firestore';
-import type { EventInput, EventRecord, Page } from '@ticket-maestro/shared';
+import { seatMapCapacity, type EventInput, type EventRecord, type Page, type SeatMap } from '@ticket-maestro/shared';
+
+/** Firestore does not preserve map key order, so plans are compared field by field. */
+function seatMapKey(map: SeatMap | undefined): string {
+  if (!map) return '';
+  return JSON.stringify([map.stageLabel ?? '', map.sections.map(section => [section.id, section.name, section.rows, section.seatsPerRow, section.tier ?? 0, section.aisles ?? []])]);
+}
 import { db } from '../firebase.js';
+import { releaseExpiredHolds, seatStateRef } from './reservations.js';
 import { ApiError } from '../errors.js';
 
 function toEvent(id: string, data: DocumentData): EventRecord {
@@ -51,6 +58,8 @@ export async function createEvent(input: EventInput, managerId: string): Promise
 
 export async function updateEvent(id: string, input: EventInput, actorId: string, isAdmin: boolean): Promise<EventRecord> {
   const ref = db.collection('events').doc(id);
+  // Expiry is on demand (no timer): abandoned holds must not count as active reservations or reserved seats here.
+  await releaseExpiredHolds(id);
   return db.runTransaction(async tx => {
     const doc = await tx.get(ref);
     if (!doc.exists) throw new ApiError(404, 'Nie znaleziono wydarzenia.', 'NOT_FOUND');
@@ -58,9 +67,13 @@ export async function updateEvent(id: string, input: EventInput, actorId: string
     if (!isAdmin && current.managerId !== actorId) throw new ApiError(403, 'Możesz edytować tylko swoje wydarzenia.', 'FORBIDDEN');
     const active = await tx.get(db.collection('reservations').where('eventId', '==', id).where('status', 'in', ['PENDING_PAYMENT', 'CONFIRMED']));
     const confirmedTickets = active.docs.filter(reservation => reservation.get('status') === 'CONFIRMED').reduce((sum, reservation) => sum + Number(reservation.get('quantity') ?? 0), 0);
-    if (input.capacity < confirmedTickets || input.capacity < current.reserved) throw new ApiError(409, 'Nowa pojemność nie może być mniejsza od aktywnych rezerwacji.', 'CAPACITY_CONFLICT');
     if (input.status === 'CANCELLED' && !active.empty) throw new ApiError(409, 'Najpierw anuluj aktywne rezerwacje, aby odwołać wydarzenie.', 'ACTIVE_RESERVATIONS');
-    const updated = { ...current, ...input, titleNormalized: input.title.toLocaleLowerCase('pl-PL'), available: input.capacity - current.reserved, updatedAt: new Date().toISOString() };
+    // Numbered seating keeps its plan unless a new one is sent; capacity always follows the plan.
+    const seatMap = input.seatMap ?? current.seatMap;
+    const capacity = seatMap ? seatMapCapacity(seatMap) : input.capacity;
+    if (input.seatMap && seatMapKey(input.seatMap) !== seatMapKey(current.seatMap) && !active.empty) throw new ApiError(409, 'Nie można zmienić planu sali, gdy istnieją aktywne rezerwacje.', 'SEAT_MAP_LOCKED');
+    if (capacity < confirmedTickets || capacity < current.reserved) throw new ApiError(409, 'Nowa pojemność nie może być mniejsza od aktywnych rezerwacji.', 'CAPACITY_CONFLICT');
+    const updated = { ...current, ...input, ...(seatMap ? { seatMap } : {}), capacity, titleNormalized: input.title.toLocaleLowerCase('pl-PL'), available: capacity - current.reserved, updatedAt: new Date().toISOString() };
     tx.set(ref, updated);
     return updated;
   });
@@ -68,6 +81,8 @@ export async function updateEvent(id: string, input: EventInput, actorId: string
 
 export async function deleteEvent(id: string, actorId: string, isAdmin: boolean): Promise<void> {
   const ref = db.collection('events').doc(id);
+  // An abandoned, expired hold must not block deletion (there is no background sweeper).
+  await releaseExpiredHolds(id);
   await db.runTransaction(async tx => {
     const doc = await tx.get(ref);
     if (!doc.exists) throw new ApiError(404, 'Nie znaleziono wydarzenia.', 'NOT_FOUND');
@@ -75,6 +90,7 @@ export async function deleteEvent(id: string, actorId: string, isAdmin: boolean)
     if (!isAdmin && current.managerId !== actorId) throw new ApiError(403, 'Możesz usuwać tylko swoje wydarzenia.', 'FORBIDDEN');
     const active = await tx.get(db.collection('reservations').where('eventId', '==', id).where('status', 'in', ['PENDING_PAYMENT', 'CONFIRMED']));
     if (!active.empty) throw new ApiError(409, 'Nie można usunąć wydarzenia z aktywnymi rezerwacjami.', 'ACTIVE_RESERVATIONS');
+    tx.delete(seatStateRef(id));
     tx.delete(ref);
   });
 }

@@ -1,5 +1,5 @@
 import { sleep } from 'k6';
-import { BASE_URL, get, responseCheck, standardThresholds, summary } from './lib.js';
+import { get, responseCheck, standardThresholds, summary } from './lib.js';
 
 export const options = { scenarios: { browse: { executor: 'ramping-vus', startVUs: 0, stages: [{ duration: __ENV.RAMP_DURATION || '30s', target: Number(__ENV.START_VUS || 20) }, { duration: __ENV.HOLD_DURATION || '1m', target: Number(__ENV.TARGET_VUS || 50) }, { duration: __ENV.RAMP_DOWN || '15s', target: 0 }] } }, thresholds: standardThresholds };
 export default function () {
