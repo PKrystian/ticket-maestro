@@ -28,7 +28,7 @@ param(
   [string]$FirebaseAuthDomain = '',
   [string]$AppName = 'ticket-maestro',
   [string]$EnvironmentName = 'ticket-maestro-env',
-  [string]$SourceDir = (Join-Path $PSScriptRoot '..\..'),
+  [string]$SourceDir = '',
   [string]$Tag = (Get-Date -Format 'yyyyMMdd-HHmmss'),
   [switch]$SkipBuild
 )
@@ -56,8 +56,10 @@ if ($SkipBuild -and -not $PSBoundParameters.ContainsKey('Tag')) {
   throw 'Przy -SkipBuild podaj -Tag istniejącego obrazu.'
 }
 if (-not $FirebaseAuthDomain) { $FirebaseAuthDomain = "$FirebaseProjectId.firebaseapp.com" }
+# $PSScriptRoot bywa pusty w domyślnych wartościach parametrów (Windows PowerShell 5.1 + -File), więc liczymy tutaj.
+if (-not $SourceDir) { $SourceDir = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\..' }
 
-$source = (Resolve-Path $SourceDir -ErrorAction Stop).Path
+$source =(Resolve-Path $SourceDir -ErrorAction Stop).Path
 $keyPath = (Resolve-Path $ServiceAccountKey -ErrorAction Stop).Path
 if ($keyPath.StartsWith($source, [StringComparison]::OrdinalIgnoreCase)) {
   throw "Klucz $keyPath leży w folderze projektu i trafiłby do obrazu Dockera. Przenieś go poza $source."

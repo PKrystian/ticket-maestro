@@ -22,7 +22,7 @@ param(
   [Parameter(Mandatory = $true)][string]$FirebaseApiKey,
   [string]$FirebaseAuthDomain = '',
   [string]$ImageName = 'ticket-maestro',
-  [string]$SourceDir = (Join-Path $PSScriptRoot '..\..'),
+  [string]$SourceDir = '',
   [string]$Tag = (Get-Date -Format 'yyyyMMdd-HHmmss'),
   [string]$DeployHookUrl = ''
 )
@@ -34,7 +34,9 @@ function Invoke-Checked {
 }
 
 if (-not $FirebaseAuthDomain) { $FirebaseAuthDomain = "$FirebaseProjectId.firebaseapp.com" }
-$source = (Resolve-Path $SourceDir -ErrorAction Stop).Path
+# $PSScriptRoot bywa pusty w domyślnych wartościach parametrów (Windows PowerShell 5.1 + -File), więc liczymy tutaj.
+if (-not $SourceDir) { $SourceDir = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\..' }
+$source =(Resolve-Path $SourceDir -ErrorAction Stop).Path
 
 # Obraz będzie publiczny: upewnij się, że do kontekstu builda nie trafi żaden klucz prywatny.
 $leaked = Get-ChildItem -Path $source -Recurse -File -Include '*.json', '*.pem', '*.key' -ErrorAction SilentlyContinue |
