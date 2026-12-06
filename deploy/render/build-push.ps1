@@ -33,6 +33,12 @@ function Invoke-Checked {
   if ($LASTEXITCODE -ne 0) { throw "Polecenie '$File $($Arguments[0])' zakończyło się kodem $LASTEXITCODE." }
 }
 
+if ($DockerHubUser -cnotmatch '^[a-z0-9]{4,30}$') {
+  throw "Nieprawidłowy -DockerHubUser '$DockerHubUser'. Podaj swój login Docker Hub (4-30 małych liter/cyfr), a nie przykład z instrukcji."
+}
+if ($FirebaseProjectId -match 'x{3,}') {
+  throw "Nieprawidłowy -FirebaseProjectId '$FirebaseProjectId'. Podaj prawdziwe Project ID z ustawień Firebase."
+}
 if (-not $FirebaseAuthDomain) { $FirebaseAuthDomain = "$FirebaseProjectId.firebaseapp.com" }
 # $PSScriptRoot bywa pusty w domyślnych wartościach parametrów (Windows PowerShell 5.1 + -File), więc liczymy tutaj.
 if (-not $SourceDir) { $SourceDir = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) '..\..' }
