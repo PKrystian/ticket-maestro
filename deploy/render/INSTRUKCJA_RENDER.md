@@ -155,6 +155,7 @@ git -C ticket-maestro pull
 | Objaw | Przyczyna / co zrobić |
 | --- | --- |
 | Logowanie: `auth/unauthorized-domain` | Dodaj domenę `onrender.com` w Firebase → Authorized domains (krok 4.1). |
+| Log: `The file at /etc/secrets/firebase-sa.json does not exist` | Secret File nie trafił do usługi. Sprawdź nazwę (dokładnie `firebase-sa.json`) na dole zakładki **Environment**. Jeśli sekcji Secret Files tam nie ma, utwórz **Environment Group** z tym plikiem i podłącz ją do usługi (Environment → Linked Environment Groups). Potem **Manual Deploy**. |
 | `/readyz` zwraca `not_ready` | Sprawdź Secret File `firebase-sa.json`, zmienną `GOOGLE_APPLICATION_CREDENTIALS` i `FIREBASE_PROJECT_ID`. Logi: Render → Logs. |
 | Błąd o brakującym indeksie Firestore | Wgraj indeksy (krok 1.6) i poczekaj, aż się zbudują. |
 | Aplikacja nagle zwraca błędy bazy | Przekroczony dzienny limit Firebase Spark. Wróci sama następnego dnia. |
