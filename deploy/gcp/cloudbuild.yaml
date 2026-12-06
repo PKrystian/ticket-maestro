@@ -1,0 +1,28 @@
+# Buduje obraz TicketMaestro z produkcyjną konfiguracją Firebase i wypycha go do Artifact Registry.
+# Uruchamiane z głównego folderu repozytorium:
+#   gcloud builds submit . --config deploy/gcp/cloudbuild.yaml --substitutions=...
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args:
+      - build
+      - --tag
+      - ${_IMAGE}
+      - --build-arg
+      - VITE_FIREBASE_API_KEY=${_FIREBASE_API_KEY}
+      - --build-arg
+      - VITE_FIREBASE_AUTH_DOMAIN=${_FIREBASE_AUTH_DOMAIN}
+      - --build-arg
+      - VITE_FIREBASE_PROJECT_ID=${PROJECT_ID}
+      - --build-arg
+      - VITE_FIREBASE_AUTH_EMULATOR_URL=
+      - .
+images:
+  - ${_IMAGE}
+substitutions:
+  _IMAGE: europe-west1-docker.pkg.dev/${PROJECT_ID}/ticket-maestro/app:latest
+  _FIREBASE_API_KEY: ''
+  _FIREBASE_AUTH_DOMAIN: ''
+options:
+  logging: CLOUD_LOGGING_ONLY
+  dynamicSubstitutions: true
+timeout: 1200s

@@ -9,3 +9,7 @@ test-results
 .env
 .env.*
 !.env.example
+deploy
+secrets
+firebase-sa*.json
+*service-account*.json
