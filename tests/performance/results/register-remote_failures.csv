@@ -1,0 +1,2 @@
+Method,Name,Error,Occurrences,First Seen,Last Seen
+POST,auth:signUp (remote Google Auth),CatchResponseError('signUp returned 400'),1000,2026-12-12T07:52:34Z,2026-12-12T07:52:39Z
