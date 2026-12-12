@@ -26,6 +26,7 @@
     "format": "prettier --write .",
     "perf:prepare": "node tests/performance/prepare.mjs",
     "perf:check": "node tests/performance/check.mjs",
+    "perf:metrics": "node tests/performance/metrics-diff.mjs",
     "perf:load": "k6 run tests/performance/k6/load.js",
     "perf:stress": "k6 run tests/performance/k6/stress.js",
     "perf:spike": "k6 run tests/performance/k6/spike.js",

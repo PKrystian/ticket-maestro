@@ -301,6 +301,21 @@ Skrot:
   - Pomiar samej przepustowosci Render bez zuzywania bazy: obciazac /healthz
     (nie czyta Firestore, nie jest objety limitem 429).
   - Zuzycie bazy: Firebase -> Firestore -> Usage.
+  - Czasy odpowiedzi po stronie serwera (uzupelnienie wynikow k6):
+    1. Render -> Environment: METRICS_ENABLED = true -> Save (restart).
+    2. W osobnym terminalu, PRZED testem:
+           node tests/performance/metrics-diff.mjs https://ticket-maestro-latest.onrender.com
+       (lub "pnpm perf:metrics <adres>"). Skrypt robi migawke /metrics.
+    3. Uruchomic test k6, po jego zakonczeniu nacisnac Enter.
+    4. Wynik: dla kazdego endpointu liczba zapytan, req/s, srednia, p50/p95/p99
+       (szacowane z przedzialow histogramu), statusy HTTP, kody bledow API
+       i ponowienia transakcji Firestore. Zapis w tests/performance/results/.
+    Liczniki zyja w pamieci procesu - uspienie/restart Render je zeruje
+    (skrypt to wykrywa i ostrzega). Tryb reczny: "snapshot <plik> <adres>"
+    przed i po, potem "diff <przed> <po>". Endpoint /metrics jest publiczny,
+    wiec po testach ustawic METRICS_ENABLED z powrotem na false.
+    Porownanie: k6 = czas u uzytkownika (siec + kolejka + serwer),
+    metrics-diff = czas pracy samej aplikacji, Render -> Metrics = CPU/RAM.
 
 
 ------------------------------------------------------------------------------
